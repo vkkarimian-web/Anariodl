@@ -1,0 +1,99 @@
+# مسیر این فایل در مخزن:  .github/workflows/build-from-zip.yml
+# جدیدترین فایل zip مخزن (با هر نامی) را باز می‌کند و APK دیباگ kipit می‌سازد.
+name: Build kipit APK
+
+on:
+  push:
+    paths:
+      - '**.zip'
+      - '.github/workflows/build-from-zip.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MIN_SDK: '31'   # فقط گوشی‌های جدید (اندروید ۱۲ به بالا). برای گوشی‌های قدیمی‌تر: 26
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # برای تشخیص جدیدترین zip
+
+      - name: Find and unzip newest project zip
+        run: |
+          git -c core.quotePath=false ls-files -- '*.zip' '*.ZIP' | while IFS= read -r f; do
+            printf '%s\t%s\n' "$(git log -1 --format=%ct -- "$f")" "$f"
+          done | sort -t "$(printf '\t')" -k1,1nr -k2,2Vr | cut -f2- > "$RUNNER_TEMP/zips.txt"
+
+          ZIP=""
+          while IFS= read -r f; do
+            unzip -Z1 "$f" > "$RUNNER_TEMP/list.txt" || continue
+            if grep -qE '(^|/)settings\.gradle(\.kts)?$' "$RUNNER_TEMP/list.txt"; then ZIP="$f"; break; fi
+          done < "$RUNNER_TEMP/zips.txt"
+          if [ -z "$ZIP" ]; then echo "::error::هیچ zip دارای settings.gradle پیدا نشد"; exit 1; fi
+
+          mkdir -p "$RUNNER_TEMP/src"
+          unzip -q "$ZIP" -d "$RUNNER_TEMP/src"
+          DIR=$(find "$RUNNER_TEMP/src" \( -name settings.gradle.kts -o -name settings.gradle \) -not -path '*/__MACOSX/*' \
+                | awk '{ print length($0) "\t" $0 }' | sort -n | head -n 1 | cut -f2- | xargs -d '\n' dirname)
+          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "ساخته‌شده از: \`$ZIP\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Target new phones only
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: sed -i -E "s/(minSdk *= *)[0-9]+/\1$MIN_SDK/" */build.gradle.kts
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -o pipefail
+          gradle :app:assembleDebug --stacktrace --continue 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Rename APK
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" "$RUNNER_TEMP/out/kipit-debug-$GITHUB_RUN_NUMBER.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kipit-debug-apk
+          path: ${{ runner.temp }}/out/*.apk
+          if-no-files-found: error
+
+      # تست‌ها بعد از آپلود APK اجرا می‌شوند تا شکست تست جلوی گرفتن APK را نگیرد
+      - name: Core tests
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -o pipefail
+          gradle :core:test 2>&1 | tee -a "$RUNNER_TEMP/build.log"
+
+      - name: Show errors
+        if: failure()
+        run: |
+          {
+            echo '### خطاها'
+            echo '```'
+            grep -E '^e: |error:|FAILED|What went wrong|^> ' "$RUNNER_TEMP/build.log" | head -n 80 || echo 'لاگ کامل را از بخش Artifacts بگیرید'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
